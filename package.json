@@ -41,7 +41,7 @@
   },
   "dependencies": {
     "@electric-sql/pglite": "0.5.8",
-    "@fastify/static": "10.1.5",
+    "@fastify/static": "10.1.12",
     "fastify": "5.12.5",
     "pg": "8.23.0",
     "zod": "4.6.5"
