@@ -6,11 +6,18 @@ const ATTENTION_LIMIT = 50;
 
 export async function getStatus(kit: UndoKit, actor: Actor): Promise<StatusView> {
   const ws = actor.workspace_id;
-  const jobs = await kit.db.query<{ state: string; n: number }>("SELECT state, count(*)::int AS n FROM jobs WHERE workspace_id = $1::uuid GROUP BY state", [ws]);
-  const ops = await kit.db.query<{ state: string; n: number }>("SELECT state, count(*)::int AS n FROM operations WHERE workspace_id = $1::uuid GROUP BY state", [ws]);
-  const compUnknown = await kit.db.query<{ n: number }>("SELECT count(*)::int AS n FROM compensations WHERE workspace_id = $1::uuid AND state = 'unknown'", [ws]);
-  const jobCount = (state: string): number => jobs.rows.find((r) => r.state === state)?.n ?? 0;
-  const opCount = (state: string): number => ops.rows.find((r) => r.state === state)?.n ?? 0;
+  type CountSource = "job" | "operation" | "compensation";
+  const counts = await kit.db.query<{ source: CountSource; state: string; n: number }>(
+    `SELECT 'job' AS source, state, count(*)::int AS n FROM jobs WHERE workspace_id = $1::uuid GROUP BY state
+     UNION ALL
+     SELECT 'operation', state, count(*)::int FROM operations WHERE workspace_id = $1::uuid GROUP BY state
+     UNION ALL
+     SELECT 'compensation', 'unknown', count(*)::int FROM compensations WHERE workspace_id = $1::uuid AND state = 'unknown'`,
+    [ws],
+  );
+  const count = (source: CountSource, state: string): number => counts.rows.find((r) => r.source === source && r.state === state)?.n ?? 0;
+  const jobCount = (state: string): number => count("job", state);
+  const opCount = (state: string): number => count("operation", state);
 
   const attention: StatusView["attention"] = [];
   const unknownOps = await kit.db.query<{ id: string; failure_message: string | null }>(
@@ -79,7 +86,7 @@ export async function getStatus(kit: UndoKit, actor: Actor): Promise<StatusView>
       unknown: opCount("unknown"),
       conflict: opCount("conflict"),
     },
-    compensations_unknown: compUnknown.rows[0]?.n ?? 0,
+    compensations_unknown: count("compensation", "unknown"),
     attention: attention.slice(0, ATTENTION_LIMIT),
   };
 }
