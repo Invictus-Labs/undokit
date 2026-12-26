@@ -92,10 +92,11 @@ describe("AC-10 portability and corruption", () => {
   });
 
   it("reads seven collections per batch and preserves evidence across the 25-operation boundary", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 25; i++) ids.push((await env.plan({ lead_score: 100 + i })).id);
     const applied = await env.applyOnce({ lead_score: 77 });
     await env.compensateOnce(applied.id);
-    const ids = [applied.id];
-    for (let i = 0; i < 25; i++) ids.push((await env.plan({ lead_score: 100 + i })).id);
+    ids.push(applied.id); // Reversing puts the compensated operation in the full batch.
     const single = await exportBundle(env.kit, env.operator, { operation_ids: [applied.id] });
     const db = env.kit.db;
     const outer = vi.spyOn(db, "query");
