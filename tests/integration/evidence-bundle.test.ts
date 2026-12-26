@@ -1,10 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   contentHash,
+  createConnector,
   exportBundle,
   getImport,
   importBundle,
   listImports,
+  planOperation,
   verifyBundleText,
   type EvidenceBundle,
 } from "../../src/index.js";
@@ -12,6 +14,7 @@ import { reportInputFromBundle } from "../../src/report/from-bundle.js";
 import { renderReport } from "../../src/report/render.js";
 import { leakedNeedles, loadHostile, loadSecrets } from "../helpers/fixtures.js";
 import { makeEnv, rejection, type Env } from "../helpers/kit.js";
+import { demoPolicy } from "../helpers/policy.js";
 
 let env: Env;
 let clean: Env;
@@ -86,6 +89,48 @@ describe("AC-10 portability and corruption", () => {
     const { ids } = await seedEvidence();
     const only = await exportBundle(env.kit, env.operator, { operation_ids: [ids[0]!] });
     expect(Object.keys(only.files)).toEqual([`operations/${ids[0]}.json`]);
+  });
+
+  it("reads seven collections per batch and preserves evidence across the 25-operation boundary", async () => {
+    const applied = await env.applyOnce({ lead_score: 77 });
+    await env.compensateOnce(applied.id);
+    const ids = [applied.id];
+    for (let i = 0; i < 25; i++) ids.push((await env.plan({ lead_score: 100 + i })).id);
+    const single = await exportBundle(env.kit, env.operator, { operation_ids: [applied.id] });
+    const db = env.kit.db;
+    const outer = vi.spyOn(db, "query");
+    const transaction = db.transaction.bind(db);
+    const batches: string[][] = [];
+    db.transaction = (fn) => transaction(async (tx) => {
+      const query = vi.spyOn(tx, "query");
+      const result = await fn(tx);
+      batches.push(query.mock.calls.map(([sql]) => sql));
+      return result;
+    });
+
+    const bundle = await exportBundle(env.kit, env.operator, { operation_ids: [...ids.reverse(), applied.id.toUpperCase()] });
+    expect(outer).not.toHaveBeenCalled();
+    expect(batches).toHaveLength(2);
+    for (const batch of batches) {
+      expect(batch[0]).toBe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      expect(batch.filter((sql) => sql.startsWith("SELECT"))).toHaveLength(7);
+    }
+    expect(bundle.manifest.file_count).toBe(26);
+    expect(bundle.files).toMatchObject(single.files);
+    expect(verifyBundleText(JSON.stringify(bundle)).bundle_hash).toBe(bundle.bundle_hash);
+  });
+
+  it("rejects mixed subsets with a missing or foreign operation instead of returning partial evidence", async () => {
+    const local = await env.plan({ lead_score: 100 });
+    const connector = await createConnector(env.kit, env.adminB, { kind: "simulator", name: "other", policy: demoPolicy(), config: {} });
+    const version = env.kit.connectors.simulator(connector.id).seed("contact-0001", { lead_score: 1 });
+    const foreign = await planOperation(env.kit, env.operatorB, {
+      connector_id: connector.id, record_ref: "contact-0001", patch: { lead_score: 2 }, expected_version: version,
+    }, "foreign-operation");
+    for (const id of [env.kit.ids.next(), foreign.body.id]) {
+      await expect(exportBundle(env.kit, env.operator, { operation_ids: [local.id, id] }))
+        .rejects.toMatchObject({ code: "NOT_FOUND", message: "operation not found" });
+    }
   });
 
   describe("sad: corrupt bundles fail with a typed error and leave zero accepted rows", () => {
@@ -227,7 +272,8 @@ describe("AC-10 portability and corruption", () => {
       const e = await makeEnv({ sensitiveFields: ["owner_label"] });
       try {
         const op = await e.applyOnce({ owner_label: "alice-private-name" });
-        const bundle = await exportBundle(e.kit, e.admin, { operation_ids: [op.id] });
+        const second = await e.plan({ lead_score: 77 });
+        const bundle = await exportBundle(e.kit, e.admin, { operation_ids: [op.id, second.id] });
         const text = JSON.stringify(bundle);
         expect(text).not.toContain("alice-private-name");
         expect(text).not.toContain("team-red");

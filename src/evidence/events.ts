@@ -73,14 +73,33 @@ export async function listEvents(tx: Queryable, operationId: string): Promise<Ev
     "SELECT seq, event_type, payload, prev_hash, event_hash, created_at FROM evidence_events WHERE operation_id = $1 ORDER BY seq",
     [operationId],
   );
-  return res.rows.map((r) => ({
+  return res.rows.map(eventView);
+}
+
+export async function listEventsByOperation(tx: Queryable, ids: string[]): Promise<Map<string, EventView[]>> {
+  const { rows } = await tx.query<EventRow & { operation_id: string }>(
+    `SELECT operation_id, seq, event_type, payload, prev_hash, event_hash, created_at
+     FROM evidence_events WHERE operation_id = ANY($1::uuid[]) ORDER BY operation_id, seq`,
+    [ids],
+  );
+  const groups = new Map<string, EventView[]>();
+  for (const row of rows) {
+    const events = groups.get(row.operation_id);
+    if (events) events.push(eventView(row));
+    else groups.set(row.operation_id, [eventView(row)]);
+  }
+  return groups;
+}
+
+function eventView(r: EventRow): EventView {
+  return {
     seq: r.seq,
     event_type: r.event_type,
     payload: r.payload,
     prev_hash: r.prev_hash,
     event_hash: r.event_hash,
     created_at: r.created_at.replace(/\.(\d{3})\d*Z$/, ".$1Z"),
-  }));
+  };
 }
 
 /** Recompute the chain; returns the first broken seq or null when intact. */
