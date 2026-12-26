@@ -4,7 +4,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AppError,
   FixedClock,
@@ -16,6 +16,7 @@ import {
   canonicalJson,
   contentHash,
   createConnector,
+  createCompensationPlan,
   createMember,
   createUndoKit,
   createWorker,
@@ -310,6 +311,29 @@ describe("operations and jobs: disabled connectors, tampered plans, cursors", ()
     const third = await e.kit.db.query<{ id: string }>("SELECT id FROM compensations WHERE operation_id = $1::uuid AND state = 'conflict' LIMIT 1", [op.id]);
     expect(third.rows).toHaveLength(1);
     expect((await rejection(() => createCompensationPlan(e.kit, e.operator, op.id))).code).toBe("INVALID_STATE");
+  });
+
+  it("loads only the current operation page in six reads and preserves each role's detail view", async () => {
+    const e = await env({ sensitiveFields: ["lead_score"] });
+    const older = await e.plan({ lead_score: 41 });
+    const applied = await e.applyOnce({ lifecycle_stage: "customer", lead_score: 82 });
+    e.sim.externalEdit("contact-0001", { lead_score: 94 });
+    await createCompensationPlan(e.kit, e.operator, applied.id);
+    const pending = await e.plan({ lead_score: 73 });
+    const query = vi.spyOn(e.kit.db, "query");
+    expect((await listOperations(e.kit, e.operatorB)).items).toEqual([]);
+    expect(query).toHaveBeenCalledTimes(1);
+
+    for (const actor of [e.viewer, e.operator]) {
+      query.mockClear();
+      const page = await listOperations(e.kit, actor, { limit: 2 });
+      expect(query).toHaveBeenCalledTimes(6);
+      for (const [, args] of query.mock.calls.slice(1)) expect(args?.flat()).not.toContain(older.id);
+      expect(page.items).toEqual([await e.view(pending.id, actor), await e.view(applied.id, actor)]);
+      const conflict = page.items[1]?.compensations[0]?.conflicts.find((c) => c.field === "lead_score");
+      expect(conflict?.actual).toBe(actor === e.viewer ? "[REDACTED]" : 94);
+      expect((await listOperations(e.kit, actor, { cursor: page.next_cursor! })).items).toEqual([await e.view(older.id, actor)]);
+    }
   });
 
   it("operation and job lists page by cursor with state filters, and reject malformed cursors", async () => {
