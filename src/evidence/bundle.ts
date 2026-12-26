@@ -15,9 +15,9 @@ import {
   type OperationEvidenceDoc,
 } from "../domain/types.js";
 import { createSystemWorkspace, findSystemWorkspace } from "../services/auth.js";
-import { assertReady, assertUuid, isUniqueViolation, parseBody, requireRole, type Actor } from "../services/common.js";
-import { buildOperationView } from "../services/views.js";
-import { listEvents, verifyEventChain } from "./events.js";
+import { assertReady, assertUuid, isUniqueViolation, parseBody, requireRole, type Actor, type OperationRow } from "../services/common.js";
+import { buildOperationView, viewsFromRows } from "../services/views.js";
+import { listEvents, listEventsByOperation, verifyEventChain } from "./events.js";
 import { clampLimit, encodeCursor, type Page } from "../services/operations.js";
 
 function bundleHeaderHash(b: Pick<EvidenceBundle, "schema_version" | "kind" | "bundle_id" | "created_at" | "workspace_id" | "generator" | "redacted" | "manifest">): string {
@@ -34,6 +34,34 @@ function bundleHeaderHash(b: Pick<EvidenceBundle, "schema_version" | "kind" | "b
 }
 
 /* ---------- export ---------- */
+
+const EXPORT_BATCH_SIZE = 25;
+
+async function readExportBatch(kit: UndoKit, workspaceId: string, ids: string[], offset: number) {
+  if (ids.length === 1) {
+    const view = await buildOperationView(kit, kit.db, workspaceId, ids[0]!, "export");
+    return [{ view, events: await listEvents(kit.db, view.id) }];
+  }
+
+  // Keep each view and its event chain on the same snapshot. Release it before validating and hashing.
+  const batch = ids.slice(offset, offset + EXPORT_BATCH_SIZE);
+  return kit.db.transaction(async (tx) => {
+    await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const { rows } = await tx.query<OperationRow>(
+      "SELECT * FROM operations WHERE workspace_id = $1::uuid AND id = ANY($2::uuid[])",
+      [workspaceId, batch],
+    );
+    const byId = new Map(rows.map((op) => [op.id, op]));
+    const ops = batch.map((id) => {
+      const op = byId.get(id);
+      if (!op) throw new AppError("NOT_FOUND", "operation not found");
+      return op;
+    });
+    const views = await viewsFromRows(kit, tx, ops, "export");
+    const events = await listEventsByOperation(tx, batch);
+    return views.map((view) => ({ view, events: events.get(view.id) ?? [] }));
+  });
+}
 
 export async function exportBundle(kit: UndoKit, actor: Actor, body: unknown = {}): Promise<EvidenceBundle> {
   requireRole(actor, "operator");
@@ -54,18 +82,19 @@ export async function exportBundle(kit: UndoKit, actor: Actor, body: unknown = {
 
   const files: Record<string, OperationEvidenceDoc> = {};
   const manifestFiles: { path: string; sha256: string; bytes: number }[] = [];
-  for (const id of ids) {
-    const view = await buildOperationView(kit, kit.db, actor.workspace_id, id, "export");
-    const events = await listEvents(kit.db, id);
-    const doc = operationEvidenceDocSchema.parse({
-      schema_version: SCHEMA_VERSION,
-      kind: "operation-evidence",
-      operation: redactDeep(view, kit.secrets),
-      events,
-    });
-    const path = `operations/${view.id}.json`;
-    files[path] = doc;
-    manifestFiles.push({ path, sha256: contentHash(doc), bytes: Buffer.byteLength(canonicalJson(doc)) });
+  for (let offset = 0; offset < ids.length; offset += EXPORT_BATCH_SIZE) {
+    const batch = await readExportBatch(kit, actor.workspace_id, ids, offset);
+    for (const { view, events } of batch) {
+      const doc = operationEvidenceDocSchema.parse({
+        schema_version: SCHEMA_VERSION,
+        kind: "operation-evidence",
+        operation: redactDeep(view, kit.secrets),
+        events,
+      });
+      const path = `operations/${view.id}.json`;
+      files[path] = doc;
+      manifestFiles.push({ path, sha256: contentHash(doc), bytes: Buffer.byteLength(canonicalJson(doc)) });
+    }
   }
   manifestFiles.sort((a, b) => (a.path < b.path ? -1 : 1));
   const manifest = {
