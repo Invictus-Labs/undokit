@@ -7,6 +7,7 @@ it("reads status in six queries and keeps counts separate by workspace and sourc
   try {
     const op = await e.applyOnce({ lead_score: 71 });
     const comp = await e.compensateOnce(op.id);
+    expect((await getStatus(e.kit, e.viewer)).compensations_unknown).toBe(0);
     const pending = await e.planAndApprove({ lead_score: 73 }, { record_ref: "contact-0002" });
     // Seed overlapping state names with distinct counts in the scratch database.
     await e.kit.db.query("UPDATE compensations SET state = 'unknown' WHERE id = $1", [comp.compensation_id]);
