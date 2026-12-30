@@ -1,9 +1,12 @@
 import type { UndoKit } from "../context.js";
+import type { ConnectorRow } from "../connectors/registry.js";
 import { fieldValueHash } from "../domain/plan.js";
 import { REDACTED } from "../domain/redact.js";
 import {
   SCHEMA_VERSION,
+  type ApprovalView,
   type ApplyFieldOutcome,
+  type AttemptView,
   type CompensationFieldOutcome,
   type CompensationView,
   type ConflictView,
@@ -79,7 +82,11 @@ interface SnapshotRow {
 
 export async function loadSnapshots(kit: UndoKit, q: Queryable, opId: string): Promise<Snapshot[]> {
   const res = await q.query<SnapshotRow>("SELECT * FROM field_snapshots WHERE operation_id = $1::uuid ORDER BY field", [opId]);
-  return res.rows.map((r) => ({
+  return res.rows.map((r) => decodeSnapshot(kit, opId, r));
+}
+
+function decodeSnapshot(kit: UndoKit, opId: string, r: SnapshotRow): Snapshot {
+  return {
     field: r.field,
     sensitive: r.sensitive,
     before: decryptValue(kit, opId, r.field, "before", r.before),
@@ -92,7 +99,7 @@ export async function loadSnapshots(kit: UndoKit, q: Queryable, opId: string): P
     provider_version: r.provider_version,
     apply_outcome: r.apply_outcome,
     compensation_outcome: r.compensation_outcome,
-  }));
+  };
 }
 
 /** Value the compensation expects to find on the record right now (what the apply left behind). */
@@ -196,41 +203,75 @@ export async function buildOperationView(kit: UndoKit, q: Queryable, workspaceId
   return viewFromRow(kit, q, op, audience);
 }
 
+type NamedConnector = ConnectorRow & { name: string };
+const CONNECTOR_COLUMNS = "id, name, kind, config, credentials_enc, workspace_id";
+const APPROVAL_COLUMNS = "id, phase, compensation_id, plan_hash, actor_id, created_at, expires_at";
+const ATTEMPT_COLUMNS = "id, phase, outcome, compensation_id, started_attempt_id, provider_request_id, observed_version, error_code, detail, created_at";
+
 export async function viewFromRow(kit: UndoKit, q: Queryable, op: OperationRow, audience: Audience): Promise<OperationView> {
-  const hide = redactsSensitive(audience);
   const snapshots = await loadSnapshots(kit, q, op.id);
-  const connector = await q.query<{ id: string; name: string; kind: string; config: Record<string, unknown>; credentials_enc: Envelope | null; workspace_id: string }>(
-    "SELECT id, name, kind, config, credentials_enc, workspace_id FROM connectors WHERE id = $1::uuid",
-    [op.connector_id],
-  );
+  const connector = await q.query<NamedConnector>(`SELECT ${CONNECTOR_COLUMNS} FROM connectors WHERE id = $1::uuid`, [op.connector_id]);
   const conn = connector.rows[0];
   if (!conn) throw new Error("operation references a missing connector");
-  const instance = kit.connectors.get(conn);
-  const approvals = await q.query<{
-    id: string;
-    phase: "apply" | "compensate";
-    compensation_id: string | null;
-    plan_hash: string;
-    actor_id: string;
-    created_at: string;
-    expires_at: string;
-  }>("SELECT id, phase, compensation_id, plan_hash, actor_id, created_at, expires_at FROM approvals WHERE operation_id = $1::uuid ORDER BY created_at, id", [op.id]);
-  const attempts = await q.query<{
-    id: string;
-    phase: "apply" | "compensate" | "reconcile";
-    outcome: OperationView["attempts"][number]["outcome"];
-    compensation_id: string | null;
-    started_attempt_id: string | null;
-    provider_request_id: string | null;
-    observed_version: string | null;
-    error_code: string | null;
-    detail: Record<string, unknown>;
-    created_at: string;
-  }>(
-    "SELECT id, phase, outcome, compensation_id, started_attempt_id, provider_request_id, observed_version, error_code, detail, created_at FROM attempts WHERE operation_id = $1::uuid ORDER BY created_at, id",
-    [op.id],
-  );
+  const approvals = await q.query<ApprovalView>(`SELECT ${APPROVAL_COLUMNS} FROM approvals WHERE operation_id = $1::uuid ORDER BY created_at, id`, [op.id]);
+  const attempts = await q.query<AttemptView>(`SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE operation_id = $1::uuid ORDER BY created_at, id`, [op.id]);
   const compRows = await loadCompensationRows(q, op.id);
+  return operationView(kit, op, audience, conn, snapshots, approvals.rows, attempts.rows, compRows);
+}
+
+async function byOperation<T extends { operation_id: string }>(q: Queryable, ids: string[], sql: string): Promise<Map<string, T[]>> {
+  const { rows } = await q.query<T>(sql, [ids]);
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const group = groups.get(row.operation_id);
+    if (group) group.push(row);
+    else groups.set(row.operation_id, [row]);
+  }
+  return groups;
+}
+
+/** Hydrate a workspace-scoped page. Read each child collection separately to avoid multiplying rows. */
+export async function viewsFromRows(kit: UndoKit, q: Queryable, ops: OperationRow[], audience: Audience): Promise<OperationView[]> {
+  if (!ops.length) return [];
+  if (ops.length === 1) return [await viewFromRow(kit, q, ops[0]!, audience)];
+  const ids = ops.map((op) => op.id);
+  const connectorIds = [...new Set(ops.map((op) => op.connector_id))];
+  const snapshots = await byOperation<SnapshotRow & { operation_id: string }>(q, ids,
+    "SELECT * FROM field_snapshots WHERE operation_id = ANY($1::uuid[]) ORDER BY operation_id, field",
+  );
+  const connectors = await q.query<NamedConnector>(
+    `SELECT ${CONNECTOR_COLUMNS} FROM connectors WHERE id = ANY($1::uuid[])`,
+    [connectorIds],
+  );
+  const byId = new Map(connectors.rows.map((row) => [row.id, row]));
+  const approvals = await byOperation<ApprovalView & { operation_id: string }>(q, ids,
+    `SELECT operation_id, ${APPROVAL_COLUMNS} FROM approvals WHERE operation_id = ANY($1::uuid[]) ORDER BY operation_id, created_at, id`,
+  );
+  const attempts = await byOperation<AttemptView & { operation_id: string }>(q, ids,
+    `SELECT operation_id, ${ATTEMPT_COLUMNS} FROM attempts WHERE operation_id = ANY($1::uuid[]) ORDER BY operation_id, created_at, id`,
+  );
+  const compensations = await byOperation<CompensationRow>(q, ids,
+    "SELECT * FROM compensations WHERE operation_id = ANY($1::uuid[]) ORDER BY operation_id, created_at, id",
+  );
+
+  return ops.map((op) => {
+    const conn = byId.get(op.connector_id);
+    if (!conn || conn.workspace_id !== op.workspace_id) throw new Error("operation references a missing connector");
+    return operationView(kit, op, audience, conn,
+      (snapshots.get(op.id) ?? []).map((r) => decodeSnapshot(kit, op.id, r)),
+      (approvals.get(op.id) ?? []).map(({ operation_id, ...row }) => row),
+      (attempts.get(op.id) ?? []).map(({ operation_id, ...row }) => row),
+      compensations.get(op.id) ?? [],
+    );
+  });
+}
+
+function operationView(
+  kit: UndoKit, op: OperationRow, audience: Audience, conn: NamedConnector,
+  snapshots: Snapshot[], approvals: ApprovalView[], attempts: AttemptView[], compRows: CompensationRow[],
+): OperationView {
+  const hide = redactsSensitive(audience);
+  const instance = kit.connectors.get(conn);
   return {
     schema_version: SCHEMA_VERSION,
     id: op.id,
@@ -264,8 +305,8 @@ export async function viewFromRow(kit: UndoKit, q: Queryable, op: OperationRow, 
         intended_hash: s.intended_hash,
       };
     }),
-    approvals: approvals.rows,
-    attempts: attempts.rows,
+    approvals,
+    attempts,
     compensations: compRows.map((c) => compensationView(kit, c, snapshots, audience)),
   };
 }

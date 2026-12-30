@@ -46,7 +46,7 @@ import {
   loadSnapshots,
   planValue,
   valueHash,
-  viewFromRow,
+  viewsFromRows,
   type Snapshot,
   type StoredConflict,
 } from "./views.js";
@@ -338,8 +338,7 @@ export async function listOperations(kit: UndoKit, actor: Actor, opts: ListOptio
     [actor.workspace_id, opts.state ?? null, cursor?.at ?? null, cursor?.id ?? "00000000-0000-0000-0000-000000000000", limit + 1],
   );
   const rows = res.rows.slice(0, limit);
-  const items: OperationView[] = [];
-  for (const row of rows) items.push(await viewFromRow(kit, kit.db, row, actor.role));
+  const items = await viewsFromRows(kit, kit.db, rows, actor.role);
   const last = rows.at(-1);
   return { items, next_cursor: res.rows.length > limit && last ? encodeCursor(last.created_at, last.id) : null };
 }
